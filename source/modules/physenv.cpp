@@ -74,7 +74,7 @@ static IVP_SkipType pCurrentSkipType = IVP_SkipType::IVP_None;
 struct ILuaPhysicsEnvironment;
 static inline ILuaPhysicsEnvironment* RegisterPhysicsEnvironment(IPhysicsEnvironment* pEnv);
 static inline void UnregisterPhysicsEnvironment(IPhysicsEnvironment* pEnv);
-void CheckPhysicsLag(const char* strFunctionName, CPhysicsObject* pObject1, CPhysicsObject* pObject2);
+void CheckPhysicsLag(CPhysicsObject* pObject1, CPhysicsObject* pObject2);
 
 static bool g_bReplacedIVP = false;
 static thread_local auto pCurrentTime = std::chrono::high_resolution_clock::now();
@@ -119,7 +119,7 @@ public:
 
 	bool CheckLag(const char* strFunctionName, void* pObject1, void* pObject2) IVPHolyLib_OVERRIDE
 	{
-		CheckPhysicsLag(strFunctionName, static_cast<CPhysicsObject*>(pObject1), static_cast<CPhysicsObject*>(pObject2));
+		CheckPhysicsLag(static_cast<CPhysicsObject*>(pObject1), static_cast<CPhysicsObject*>(pObject2));
 
 		return ShouldSkip();
 	}
@@ -156,8 +156,7 @@ static IVPHolyLib g_pIVPHolyLib;
 GMODPush_LuaClass(IPhysicsObject, GarrysMod::Lua::Type::PhysObj);
 
 //static Symbols::IVP_Mindist_Base_get_objects func_IVP_Mindist_Base_get_objects;
-static thread_local std::vector<GMODSDK::IVP_Real_Object*> g_pCurrentRecheckOVElement; // not a unordered_set since this should never grow huge/iterating is faster than hashing for this one.
-void CheckPhysicsLag(const char* pFunctionName, CPhysicsObject* pObject1, CPhysicsObject* pObject2)
+void CheckPhysicsLag(CPhysicsObject* pObject1, CPhysicsObject* pObject2)
 {
 	if (pCurrentSkipType != IVP_SkipType::IVP_None || g_pIsInPhysicsLagCall) // We already have a skip type.
 		return;
@@ -184,51 +183,9 @@ void CheckPhysicsLag(const char* pFunctionName, CPhysicsObject* pObject1, CPhysi
 				g_Lua->PushNil();
 			}
 
-#if CUSTOM_VPHYSICS_BUILD
-			if (g_bReplacedIVP)
-			{
-				auto ivp_vector = g_pPhysicsHolyLib->GetRecheckOVVector();
-				g_Lua->PreCreateTable(ivp_vector.len(), ivp_vector.len());
-				for (int i=0; i< ivp_vector.len(); ++i)
-				{
-					IPhysicsObject* pCurrentOVObject = (IPhysicsObject*)ivp_vector.element_at(i)->client_data;
-					if (!pCurrentOVObject)
-						continue;
-
-					Push_IPhysicsObject(g_Lua, pCurrentOVObject);
-
-					g_Lua->Push(-1);
-					Lua::RawSetI(g_Lua, -3, i+1);
-
-					g_Lua->PushNumber(i+1);
-					g_Lua->SetTable(-3);
-				}
-			} else
-#endif
-			{
-				g_Lua->PreCreateTable(g_pCurrentRecheckOVElement.size(), g_pCurrentRecheckOVElement.size());
-				int i = 0;
-				for (GMODSDK::IVP_Real_Object* pObject : g_pCurrentRecheckOVElement)
-				{
-					IPhysicsObject* pCurrentOVObject = GetClientDataFromGModObject(pObject);
-					if (!pCurrentOVObject)
-						continue;
-
-					Push_IPhysicsObject(g_Lua, pCurrentOVObject);
-
-					g_Lua->Push(-1);
-					Lua::RawSetI(g_Lua, -3, ++i);
-
-					g_Lua->PushNumber(i);
-					g_Lua->SetTable(-3);
-				}
-			}
-
-			g_Lua->PushString(pFunctionName);
-
 			g_pIsInPhysicsLagCall = true;
 			pCurrentTime = std::chrono::high_resolution_clock::now(); // Update timer.
-			if (g_Lua->CallFunctionProtected(6, 1, true))
+			if (g_Lua->CallFunctionProtected(4, 1, true))
 			{
 				int pType = (int)g_Lua->GetNumber(-1);
 				if (pType >= (int)IVP_SkipType::IVP_LastSkipType || pType < -1)
@@ -310,7 +267,7 @@ static void hook_IVP_Mindist_simulate_time_event(GMODSDK::IVP_Mindist* mindist, 
 	{
 		func_IVP_Mindist_Base_get_objects(mindist, pObjs);
 
-		CheckPhysicsLag("IVP_Mindist::simulate_time_event", GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
+		CheckPhysicsLag(GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
 	}
 
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
@@ -327,7 +284,7 @@ static void hook_IVP_Mindist_update_exact_mindist_events(GMODSDK::IVP_Mindist* m
 	{
 		func_IVP_Mindist_Base_get_objects(mindist, pObjs);
 
-		CheckPhysicsLag("IVP_Mindist::update_exact_mindist_events", GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
+		CheckPhysicsLag(GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
 	}
 
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
@@ -344,7 +301,7 @@ static GMODSDK::IVP_MRC_TYPE hook_IVP_Mindist_Minimize_Solver_p_minimize_PP(GMOD
 	{
 		func_IVP_Mindist_Base_get_objects(mindistMinimizeSolver->mindist, pObjs);
 
-		CheckPhysicsLag("IVP_Mindist_Minimize_Solver::p_minimize_PP", GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
+		CheckPhysicsLag(GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
 	}
 
 	return detour_IVP_Mindist_Minimize_Solver_p_minimize_PP.GetTrampoline<Symbols::IVP_Mindist_Minimize_Solver_p_minimize_PP>()(mindistMinimizeSolver, A, B, m_cache_A, m_cache_B);
@@ -366,16 +323,6 @@ static void hook_IVP_OV_Element_remove_oo_collision(void* ovElement, GMODSDK::IV
 		return;
 
 	detour_IVP_OV_Element_remove_oo_collision.GetTrampoline<Symbols::IVP_OV_Element_remove_oo_collision>()(ovElement, connector);
-}
-
-static Detouring::Hook detour_IVP_Mindist_Manager_recheck_ov_element;
-static void hook_IVP_Mindist_Manager_recheck_ov_element(void* mindistManager, GMODSDK::IVP_Real_Object* pRecalcObject)
-{
-	g_pCurrentRecheckOVElement.push_back(pRecalcObject);
-
-	detour_IVP_Mindist_Manager_recheck_ov_element.GetTrampoline<Symbols::IVP_Mindist_Manager_recheck_ov_element>()(mindistManager, pRecalcObject);
-
-	g_pCurrentRecheckOVElement.pop_back();
 }
 
 #endif
@@ -1041,12 +988,6 @@ void CPhysEnvModule::InitDetour(bool bPreServer)
 			&detour_IVP_OV_Element_remove_oo_collision, "IVP_OV_Element::remove_oo_collision",
 			vphysics_loader.GetModule(), Symbols::IVP_OV_Element_remove_oo_collisionSym,
 			(void*)hook_IVP_OV_Element_remove_oo_collision, m_pID
-		);
-
-		Detour::Create(
-			&detour_IVP_Mindist_Manager_recheck_ov_element, "IVP_Mindist_Manager::recheck_ov_element",
-			vphysics_loader.GetModule(), Symbols::IVP_Mindist_Manager_recheck_ov_elementSym,
-			(void*)hook_IVP_Mindist_Manager_recheck_ov_element, m_pID
 		);
 
 		func_IVP_Mindist_Base_get_objects = (Symbols::IVP_Mindist_Base_get_objects)Detour::GetFunction(vphysics_loader.GetModule(), Symbols::IVP_Mindist_Base_get_objectsSym);
