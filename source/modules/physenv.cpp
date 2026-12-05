@@ -57,9 +57,6 @@ public:
 static CPhysEnvModule g_pPhysEnvModule;
 IModule* pPhysEnvModule = &g_pPhysEnvModule;
 
-// Useful when you need a stacktrace of what happens before HolyLib:OnPhysicsLag is called. Having it as a lua function causes the backtracing to fail in gdb :sob:
-#define IVP_ALLOW_DIE_FOR_DEBUGGING 0
-
 enum class IVP_SkipType {
 	//IVP_NoCall = -2, // Were not in our expected simulation, so don't handle anything.
 	IVP_None = -1, // We didn't ask lua yet. So make the lua call.
@@ -68,9 +65,6 @@ enum class IVP_SkipType {
 	IVP_NoSkip,
 	IVP_SkipImpact,
 	IVP_SkipSimulation,
-#if IVP_ALLOW_DIE_FOR_DEBUGGING
-	IVP_Die,
-#endif
 	IVP_LastSkipType,
 };
 static IVP_SkipType pCurrentSkipType = IVP_SkipType::IVP_None;
@@ -94,7 +88,6 @@ static unordered_map<IPhysicsObject*, ILuaPhysicsEnvironment*> g_pObjects; // co
 // RaphaelIT7 (ToDo):
 // It's driving me insane, somehow it's at 160 but there is A LOT that is supposed to be before it....
 // The entire layout of IVP_Real_Object is a mess and I don't want to figure that out rn
-static bool g_bIsValidClientData = false;
 #if ARCHITECTURE_IS_X86
 static constexpr size_t IVP_REAL_OBJECT_CLIENT_DATA_OFFSET = 0x0A0;
 #else
@@ -107,19 +100,6 @@ static inline CPhysicsObject* GetClientDataFromGModObject(GMODSDK::IVP_Real_Obje
 
 	// Offset can easily be found in IVP_Real_Object constructor (It's the very last instruction load & store)
 	CPhysicsObject* pPhys = (CPhysicsObject*)*(void**)((char*)pObj + IVP_REAL_OBJECT_CLIENT_DATA_OFFSET);
-
-	// We only check ones and then pray its fine
-	// It's highly unlikely that we read the wrong offset yet still find a entry from a garbage pointer
-	// This is as the first object is highly unlikely to trigger all the way down to trigger CheckPhysicsLag
-	// We cannot verify from inside CheckPhysicsLag as it may be called while in CreatePhysicsObject setting up the fresh CPhysicsObject
-	if (!g_bIsValidClientData)
-	{
-		// If the offsets in IVP_Real_Object change then client_data access may return junk!
-		if (g_pObjects.find(pPhys) == g_pObjects.end())
-			Error("Garbage CPhysicsObject! This should NEVER happen! (%p)\n", pPhys);
-		else
-			g_bIsValidClientData = true;
-	}
 
 	return pPhys;
 }
@@ -168,22 +148,6 @@ public:
 	bool ShouldSkip() IVPHolyLib_OVERRIDE
 	{
 		return ((int)pCurrentSkipType) > 0;
-	}
-
-	void ThrowRecheckOVWarning() IVPHolyLib_OVERRIDE
-	{
-		Warning(PROJECT_NAME " - physenv: Tried to recheck_ov_element while already in a recheck_ov_element call!\nDon't change the collision rules of the current physObject!\n");
-	}
-
-	bool ShouldSkipRecheck_ov_element() IVPHolyLib_OVERRIDE
-	{
-		if (g_pIsInPhysicsLagCall)
-		{
-			Warning("Triggered recheck_ov_element while inside OnPhysLag call! This is unsafe. Skipping...\n");
-			return true;
-		}
-	
-		return false;
 	}
 };
 
@@ -270,21 +234,8 @@ void CheckPhysicsLag(const char* pFunctionName, CPhysicsObject* pObject1, CPhysi
 				if (pType >= (int)IVP_SkipType::IVP_LastSkipType || pType < -1)
 					pType = (int)IVP_SkipType::IVP_NoSkip; // Invalid value. So we won't do shit.
 
-#if IVP_ALLOW_DIE_FOR_DEBUGGING
-				if (pType == IVP_Die)
-				{
-					*(char*)0 = 0;
-					int* p = nullptr;
-					*p = 100;
-					CORE;
-				}
-#endif
-
 				pCurrentSkipType = (IVP_SkipType)pType;
 				g_Lua->Pop(1);
-
-				if (g_pPhysEnvModule.InDebug() > 2)
-					Msg(PROJECT_NAME " - physenv: HolyLib:OnPhysicsLag hook called (%i)\n", (int)pCurrentSkipType);
 
 				//g_pIVPHolyLib.SetShouldSkip(pCurrentSkipType != IVP_SkipType::IVP_None);
 			}
@@ -315,11 +266,7 @@ void PostPhysicsLag()
 		}
 
 		pCurrentTime = std::chrono::high_resolution_clock::now(); // Update timer.
-		if (g_Lua->CallFunctionProtected(2, 0, true))
-		{
-			if (g_pPhysEnvModule.InDebug() > 2)
-				Msg(PROJECT_NAME " - physenv: HolyLib:PostPhysicsLag hook called!\n");
-		}
+		g_Lua->CallFunctionProtected(2, 0, true);
 
 		if (pEnvironment)
 			pEnvironment->m_inSimulation = bPrevious;
@@ -335,9 +282,6 @@ class IVP_Mindist;
 static Detouring::Hook detour_IVP_Mindist_do_impact;
 static void hook_IVP_Mindist_do_impact(IVP_Mindist* mindist)
 {
-	if (g_pPhysEnvModule.InDebug() > 2)
-		Msg(PROJECT_NAME " - physenv: IVP_Mindist::do_impact called! (%i)\n", (int)pCurrentSkipType);
-
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipImpact)
 		return;
 
@@ -350,9 +294,6 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 	pCurrentTime = std::chrono::high_resolution_clock::now();
 	pCurrentSkipType = IVP_SkipType::IVP_None; // Idk if it can happen that something else sets it in the mean time but let's just be sure...
 
-	if (g_pPhysEnvModule.InDebug() > 2)
-		Msg(PROJECT_NAME " - physenv: IVP_Event_Manager_Standard::simulate_time_events called!\n");
-
 	detour_IVP_Event_Manager_Standard_simulate_time_events.GetTrampoline<Symbols::IVP_Event_Manager_Standard_simulate_time_events>()(eventmanager, timemanager, environment, time);
 
 	PostPhysicsLag();
@@ -363,9 +304,6 @@ static Symbols::IVP_Mindist_Base_get_objects func_IVP_Mindist_Base_get_objects;
 static Detouring::Hook detour_IVP_Mindist_simulate_time_event;
 static void hook_IVP_Mindist_simulate_time_event(GMODSDK::IVP_Mindist* mindist, void* environment)
 {
-	if (g_pPhysEnvModule.InDebug() > 2)
-		Msg(PROJECT_NAME " - physenv: IVP_Mindist::simulate_time_event called! (%i)\n", (int)pCurrentSkipType);
-
 	
 	GMODSDK::IVP_Real_Object* pObjs[2] = {nullptr, nullptr};
 	if (func_IVP_Mindist_Base_get_objects)
@@ -384,9 +322,6 @@ static void hook_IVP_Mindist_simulate_time_event(GMODSDK::IVP_Mindist* mindist, 
 static Detouring::Hook detour_IVP_Mindist_update_exact_mindist_events;
 static void hook_IVP_Mindist_update_exact_mindist_events(GMODSDK::IVP_Mindist* mindist, GMODSDK::IVP_BOOL allow_hull_conversion, GMODSDK::IVP_MINDIST_EVENT_HINT event_hint)
 {
-	if (g_pPhysEnvModule.InDebug() > 2)
-		Msg(PROJECT_NAME " - physenv: IVP_Mindist::update_exact_mindist_events called! (%i)\n", (int)pCurrentSkipType);
-
 	GMODSDK::IVP_Real_Object* pObjs[2] = {nullptr, nullptr};
 	if (func_IVP_Mindist_Base_get_objects)
 	{
@@ -398,9 +333,7 @@ static void hook_IVP_Mindist_update_exact_mindist_events(GMODSDK::IVP_Mindist* m
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
 		return;
 
-	//Msg("Debug3 start %i\n", (int)pCurrentSkipType);
 	detour_IVP_Mindist_update_exact_mindist_events.GetTrampoline<Symbols::IVP_Mindist_update_exact_mindist_events>()(mindist, allow_hull_conversion, event_hint);
-	//Msg("Debug3 end %i\n", (int)pCurrentSkipType);
 }
 
 static Detouring::Hook detour_IVP_Mindist_Minimize_Solver_p_minimize_PP;
@@ -438,18 +371,6 @@ static void hook_IVP_OV_Element_remove_oo_collision(void* ovElement, GMODSDK::IV
 static Detouring::Hook detour_IVP_Mindist_Manager_recheck_ov_element;
 static void hook_IVP_Mindist_Manager_recheck_ov_element(void* mindistManager, GMODSDK::IVP_Real_Object* pRecalcObject)
 {
-	if (g_pIVPHolyLib.ShouldSkipRecheck_ov_element())
-		return;
-
-	for (GMODSDK::IVP_Real_Object* pObject : g_pCurrentRecheckOVElement)
-	{
-		if (pObject == pRecalcObject)
-		{
-			g_pIVPHolyLib.ThrowRecheckOVWarning();
-			return;
-		}
-	}
-
 	g_pCurrentRecheckOVElement.push_back(pRecalcObject);
 
 	detour_IVP_Mindist_Manager_recheck_ov_element.GetTrampoline<Symbols::IVP_Mindist_Manager_recheck_ov_element>()(mindistManager, pRecalcObject);
@@ -748,11 +669,7 @@ void hook_CPhysicsEnvironment_DestroyObject(GMODSDK::CPhysicsEnvironment* pEnvir
 			foundIndex = i;
 
 	if (foundIndex == -1)
-	{
-		if (g_pPhysEnvModule.InDebug())
-			Warning(PROJECT_NAME " - physenv: Failed to find object on environment (%p)!\n", pEnvironment);
 		return;
-	}
 
 #if ARCHITECTURE_X86
 	pEnv->m_objects.FastRemove(foundIndex);
@@ -949,9 +866,6 @@ void CPhysEnvModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerIn
 		Util::AddValue(pLua, (int)IVP_SkipType::IVP_NoSkip, "IVP_NoSkip");
 		Util::AddValue(pLua, (int)IVP_SkipType::IVP_SkipImpact, "IVP_SkipImpact");
 		Util::AddValue(pLua, (int)IVP_SkipType::IVP_SkipSimulation, "IVP_SkipSimulation");
-#if IVP_ALLOW_DIE_FOR_DEBUGGING
-		Util::AddValue(pLua, IVP_SkipType::IVP_Die, "IVP_Die");
-#endif
 		Util::PopTable(pLua);
 	}
 }
