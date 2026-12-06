@@ -75,8 +75,6 @@ jobs:
       GARRYSMOD_COMMON: "RaphaelIT7/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
       DETOURING: "Astralcircle/detouring"
-      ADDITIONAL_LINUX_32_SETUP: "find minhook -type f \\( -name '*.h' -o -name '*.c' \\) -exec sed -i '1s/^\\xEF\\xBB\\xBF//' {} +"
-      ADDITIONAL_LINUX_64_SETUP: "find minhook -type f \\( -name '*.h' -o -name '*.c' \\) -exec sed -i '1s/^\\xEF\\xBB\\xBF//' {} +"
       BUILD_CACHE: "true"
 
   build_testingarea:
