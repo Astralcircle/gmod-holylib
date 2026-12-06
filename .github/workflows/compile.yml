@@ -1,6 +1,6 @@
 name: Build Plugin
 
-on: 
+on:
   push:
     paths:
       - '.github/workflows/compile.yml'
@@ -11,7 +11,7 @@ on:
       - '!source/public/README.md'
   pull_request:
     branches-ignore:
-      - 'new_filesystem'  
+      - 'new_filesystem'
   workflow_dispatch:
 
 env:
@@ -34,6 +34,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "patch-7"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       BUILD_CACHE: "true"
       UPLOAD_PDB: "true"
 
@@ -53,6 +54,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       BUILD_CACHE: "true"
       UPLOAD_PDB: "true"
       BUILD_WINDOWS_DEDICATED: "true"
@@ -72,6 +74,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       BUILD_CACHE: "true"
 
   build_testingarea:
@@ -94,6 +97,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       PTERODACTYL_RESTART_SLEEPTIME: "0"
       PTERODACTYL_RESTART: "true"
       BUILD_CACHE: "true"
@@ -119,6 +123,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       PTERODACTYL_RESTART_SLEEPTIME: "0"
       PTERODACTYL_RESTART: "true"
       BUILD_CACHE: "true"
@@ -145,6 +150,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       PTERODACTYL_RESTART_SLEEPTIME: "0"
       PTERODACTYL_RESTART: "true"
       BUILD_CACHE: "true"
@@ -166,6 +172,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       BUILD_CACHE: "true"
 
   build_stripped_module:
@@ -222,6 +229,7 @@ jobs:
       SOURCESDK_MINIMAL_64XBRANCH: "x86-64-patch-3"
       GARRYSMOD_COMMON: "Astralcircle/garrysmod_common"
       GARRYSMOD_COMMON_BRANCH: "holylib"
+      DETOURING: "Astralcircle/detouring"
       ADDITIONAL_LINUX_32_SETUP: 'rm -rf source/ivp && cd source/modules/ && ls | grep -xvF ${{ matrix.module }}.cpp | xargs rm -f -- && cd ../../'
       ADDITIONAL_LINUX_64_SETUP: 'rm -rf source/ivp && cd source/modules/ && ls | grep -xvF ${{ matrix.module }}.cpp | xargs rm -f -- && cd ../../'
 
@@ -784,6 +792,7 @@ jobs:
       PROJECT_NAME: "exampledll"
       BUILD_64x: "true"
       REALM: "sv"
+      DETOURING: "Astralcircle/detouring"
       BUILD_WINDOWS: "false"
       ARTIFACT_EXPIRE: "1"
       BUILD_CACHE: "true"
