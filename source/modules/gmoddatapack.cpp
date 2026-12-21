@@ -173,7 +173,7 @@ struct Token {
 
 	TokenType type;
 	TokenFlag flag = TokenFlag::NONE;
-	unsigned short lineBreaks = 0; // We apply these when writing out since we no longer store a copy of the contents
+	uint32_t lineBreaks = 0; // We apply these when writing out since we no longer store a copy of the contents
 	std::string_view content;
 };
 
@@ -976,18 +976,19 @@ static size_t RemoveServerScoped(size_t start, size_t j, std::vector<Token> &tok
 	return i;
 }
 
-static size_t FindBlockClose(const std::vector<Token>& tokens, size_t i)
+// Returns the "end" / "until" closing the block that i is in, or with bStopAtBranch the next "elseif" / "else" of it
+// We count "if" instead of "then", as every "elseif" has its own "then" but no own "end"
+static size_t FindBlockClose(const std::vector<Token>& tokens, size_t i, bool bStopAtBranch)
 {
 	int depth = 1;
 	for (++i; i < tokens.size(); ++i)
 	{
-		if (OpensBlock(tokens[i]))
+		TokenType type = tokens[i].type;
+		if (type == TK_IF || type == TK_DO || type == TK_FUNCTION || type == TK_REPEAT)
 			depth++;
-		else if (ClosesBlock(tokens[i]) && --depth <= 0)
+		else if (ClosesBlock(tokens[i]) && --depth == 0)
 			return i;
-		else if (tokens[i].type == TK_ELSE && depth == 1)
-			return i;
-		else if (tokens[i].type == TK_ELSEIF && --depth <= 0)
+		else if (bStopAtBranch && depth == 1 && (type == TK_ELSE || type == TK_ELSEIF))
 			return i;
 	}
 
@@ -1012,26 +1013,29 @@ static bool AlwaysReturns(const std::vector<Token>& tokens, size_t start, size_t
 
 static void RemoveClientScoped(size_t start, size_t j, std::vector<Token> &tokens, TokenType tok)
 {
-	size_t close = FindBlockClose(tokens, j);
-	if (close >= tokens.size() || tokens[close].type == TK_ELSEIF)
+	size_t branch = FindBlockClose(tokens, j, true); // Where our own branch stops
+	size_t end = FindBlockClose(tokens, j, false); // Where the whole if chain stops
+	if (end >= tokens.size())
 		return;
 
 	bool isElseIf = tok == TK_ELSEIF;
-	bool returns = !isElseIf && AlwaysReturns(tokens, j + 1, close);
+	bool returns = !isElseIf && AlwaysReturns(tokens, j + 1, branch);
 	NukeIfCond(start, tokens, ScopeFlags::SCOPE_CLIENT);
 	tokens[j].content = isElseIf ? "else" : "do";
 
-	bool hasLineBreaks = false;
-	bool hasElseIf = false;
-	size_t end = close;
-	if (tokens[close].type == TK_ELSE)
+	// We are always true on the client, so every branch after ours is dead
+	for (size_t i = branch; i < end; ++i)
 	{
-		NukeToken(tokens[close]);
-		end = RemoveScoped(close, tokens, TokenType::TK_ELSEIF, hasLineBreaks, hasElseIf);
+		if (!tokens[i].IsSpace() || tokens[i].type == TK_COMMENT)
+			NukeToken(tokens[i], i == branch); // One space keeps the surrounding tokens apart
 	}
 
 	if (returns)
-		RemoveScoped(end, tokens, TokenType::TK_ELSEIF, hasLineBreaks, hasElseIf);
+	{
+		bool hasLineBreaks = false;
+		bool hasElseIf = false;
+		RemoveScoped(end, tokens, TK_ELSEIF, hasLineBreaks, hasElseIf);
+	}
 }
 
 static inline bool NeedsLeftSpace(TokenSpace space)
@@ -1198,6 +1202,10 @@ static void ProcessTokens(std::vector<Token> &tokens, bool bRemoveServerCode, bo
 		if ((bRemoveComments || bMinify) && tok.type == TK_COMMENT)
 		{
 			NukeToken(tok);
+			// To Lua a comment is whitespace, so we leave some behind. Minify adds its own where needed.
+			if (!bMinify && tok.lineBreaks == 0)
+				tok.content = " ";
+
 			++i;
 			continue;
 		}
@@ -1392,7 +1400,7 @@ static inline bool CallLuaTokenizeContent(GarrysMod::Lua::ILuaInterface* LUA, To
 
 				LUA->PushString("lineBreaks");
 				LUA->RawGet(-2);
-				newToken.lineBreaks = (unsigned short)LUA->GetNumber(-1);
+				newToken.lineBreaks = (uint32_t)LUA->GetNumber(-1);
 				LUA->Pop(1);
 
 				LUA->PushString("type");
