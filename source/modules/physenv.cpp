@@ -9,12 +9,14 @@
 #include "lua.h"
 #include <chrono>
 #include <cmath>
+#include <vector>
 //#include "sourcesdk/ivp_classes.h"
 #include <vphysics_interface.h>
 //#include "sourcesdk/cphysicsobject.h"
 //#include "sourcesdk/cphysicsenvironment.h"
 #include <detouring/classproxy.hpp>
 #include "player.h"
+#include "shareddefs.h"
 #include "tier1/tier1.h"
 #define DLL_TOOLS
 #include "detours.h"
@@ -58,23 +60,53 @@ public:
 static CPhysEnvModule g_pPhysEnvModule;
 IModule* pPhysEnvModule = &g_pPhysEnvModule;
 
-// physenv.SetAvgLagThreshold(ms) enables a rolling average per environment.
+// physenv.SetAvgLagThreshold(ms) enables a five-second rolling average per environment.
 // Only profile collisions for the first step after the average reaches the threshold.
 class CPhysicsLagWindow
 {
 public:
 	using Clock = std::chrono::steady_clock;
 	using Duration = Clock::duration;
-	static constexpr int FrameCount = 32;
+	static constexpr float WindowSeconds = 5.0f;
 
-	void BeginFrame(double thresholdMs)
+	void BeginFrame(double thresholdMs, int tick, size_t windowTicks)
 	{
 		m_HookTime = {};
+		if (windowTicks != m_Ticks.size() || tick < m_iTick || (int64_t)tick - m_iTick > (int64_t)windowTicks)
+		{
+			m_Ticks.assign(windowTicks, Duration{});
+			m_iTick = tick;
+			m_iNext = 0;
+			m_TickTime = {};
+			m_Total = {};
+			m_bFull = false;
+			m_bOverloaded = false;
+			return;
+		}
+
+		// IVP can run several times in one server tick. Commit its total only once;
+		// ticks without a simulation in this environment contribute zero.
+		if (tick == m_iTick)
+			return;
+
+		while (m_iTick < tick)
+		{
+			m_Total += m_TickTime - m_Ticks[m_iNext];
+			m_Ticks[m_iNext] = m_TickTime;
+			m_TickTime = {};
+			++m_iTick;
+			if (++m_iNext == windowTicks)
+			{
+				m_iNext = 0;
+				m_bFull = true;
+			}
+		}
 		if (!m_bFull)
 			return;
 
-		// Round to Lua's double precision before comparing, even with x87 extended registers.
-		const volatile double averageMs = std::chrono::duration<double, std::milli>(m_Total).count() / FrameCount;
+		// Convert and average in one division, then round to Lua's double precision even on x87.
+		const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(m_Total).count();
+		const volatile double averageMs = totalNs / (windowTicks * 1'000'000.0);
 		const bool overloaded = thresholdMs > 0 && averageMs >= thresholdMs;
 		if (overloaded && !m_bOverloaded)
 		{
@@ -150,13 +182,7 @@ public:
 	Duration EndFrame(Duration elapsed)
 	{
 		elapsed -= m_HookTime;
-		m_Total += elapsed - m_Frames[m_iFrame];
-		m_Frames[m_iFrame] = elapsed;
-		if (++m_iFrame == FrameCount)
-		{
-			m_iFrame = 0;
-			m_bFull = true;
-		}
+		m_TickTime += elapsed;
 		return elapsed;
 	}
 
@@ -165,9 +191,11 @@ private:
 	double m_ProfileAverageMs = 0;
 	Duration m_HookTime{};
 	Duration m_CollisionTime{};
-	Duration m_Frames[FrameCount]{};
+	std::vector<Duration> m_Ticks;
+	Duration m_TickTime{};
 	Duration m_Total{};
-	int m_iFrame = 0;
+	int m_iTick = 0;
+	size_t m_iNext = 0;
 	bool m_bFull = false;
 	bool m_bOverloaded = false;
 };
@@ -672,6 +700,7 @@ LUA_FUNCTION_STATIC(physenv_GetAvgLagThreshold)
 }
 
 #if PHYSENV_INCLUDEIVPFALLBACK
+extern CGlobalVars* gpGlobals;
 static Detouring::Hook detour_IVP_Event_Manager_Standard_simulate_time_events;
 static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmanager, void* timemanager, void* environment, GMODSDK::IVP_Time time)
 {
@@ -685,7 +714,7 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 	pCurrentSkipType = IVP_SkipType::IVP_None;
 	CPhysicsEnvironment* pEnvironment = nullptr;
 	ILuaPhysicsEnvironment* pEnv = nullptr;
-	if (g_AvgLagThreshold > 0)
+	if (g_AvgLagThreshold > 0 && gpGlobals && gpGlobals->interval_per_tick >= MINIMUM_TICK_INTERVAL)
 	{
 		for (const auto& entry : g_pEnvironmentToLua)
 		{
@@ -697,7 +726,8 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 			pCurrentSkipType = pEnv->pendingSkip;
 			pEnv->pendingSkip = IVP_SkipType::IVP_None;
 			g_pLagWindow = &pEnv->lagWindow;
-			g_pLagWindow->BeginFrame(g_AvgLagThreshold);
+			const int windowTicks = TIME_TO_TICKS(CPhysicsLagWindow::WindowSeconds);
+			g_pLagWindow->BeginFrame(g_AvgLagThreshold, gpGlobals->tickcount, MAX(1, windowTicks));
 			break;
 		}
 	}
