@@ -61,7 +61,7 @@ static CPhysEnvModule g_pPhysEnvModule;
 IModule* pPhysEnvModule = &g_pPhysEnvModule;
 
 // physenv.SetAvgLagThreshold(ms) enables a five-second rolling average per environment.
-// Only profile collisions for the first step after the average reaches the threshold.
+// Profile collisions for one step on a threshold crossing or an explicit Lua request.
 class CPhysicsLagWindow
 {
 public:
@@ -72,6 +72,15 @@ public:
 	void BeginFrame(double thresholdMs, int tick, size_t windowTicks)
 	{
 		m_HookTime = {};
+		// With AVG disabled, a forced profile reports just this tick's time.
+		if (!windowTicks && m_Ticks.empty())
+		{
+			if (tick != m_iTick)
+				m_TickTime = {};
+			m_iTick = tick;
+			return;
+		}
+
 		if (windowTicks != m_Ticks.size() || tick < m_iTick || (int64_t)tick - m_iTick > (int64_t)windowTicks)
 		{
 			m_Ticks.assign(windowTicks, Duration{});
@@ -104,23 +113,36 @@ public:
 		if (!m_bFull)
 			return;
 
-		// Convert and average in one division, then round to Lua's double precision even on x87.
-		const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(m_Total).count();
-		const volatile double averageMs = totalNs / (windowTicks * 1'000'000.0);
-		const bool overloaded = thresholdMs > 0 && averageMs >= thresholdMs;
+		const bool overloaded = thresholdMs > 0 && AverageMs() >= thresholdMs;
 		if (overloaded && !m_bOverloaded)
-		{
-			m_ProfileAverageMs = averageMs;
-			m_CollisionTime = {};
-		}
+			StartProfile();
 		m_bOverloaded = overloaded;
 	}
 
-	bool IsProfiling() const { return m_ProfileAverageMs > 0; }
+	double AverageMs() const
+	{
+		// Forced reports also work while the five-second window is filling.
+		const auto total = m_bFull ? m_Total : m_Total + m_TickTime;
+		const size_t count = m_bFull ? m_Ticks.size() : m_iNext + 1;
+		// Round to Lua's double precision even on x87.
+		const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(total).count();
+		const volatile double averageMs = totalNs / (count * 1'000'000.0);
+		return averageMs;
+	}
+
+	void StartProfile()
+	{
+		if (m_bProfiling)
+			return;
+
+		m_bProfiling = true;
+		m_CollisionTime = {};
+	}
+
+	bool IsProfiling() const { return m_bProfiling; }
 
 	struct Report
 	{
-		double averageMs;
 		IPhysicsObject* first = nullptr;
 		IPhysicsObject* second = nullptr;
 	};
@@ -128,8 +150,8 @@ public:
 	template <typename IsValid>
 	Report FinishProfile(IsValid isValid)
 	{
-		Report report{m_ProfileAverageMs};
-		m_ProfileAverageMs = 0;
+		Report report;
+		m_bProfiling = false;
 		Duration firstTime{}, secondTime{};
 		for (const auto& entry : m_Objects)
 		{
@@ -188,7 +210,7 @@ public:
 
 private:
 	unordered_map<IPhysicsObject*, Duration> m_Objects;
-	double m_ProfileAverageMs = 0;
+	bool m_bProfiling = false;
 	Duration m_HookTime{};
 	Duration m_CollisionTime{};
 	std::vector<Duration> m_Ticks;
@@ -666,11 +688,8 @@ struct ILuaPhysicsEnvironment
 	//CLuaPhysicsCollisionEvent* pCollisionEvent = nullptr;
 };
 
-static void SetAvgLagThreshold(double threshold)
+static void ResetLagWindows(double threshold)
 {
-	if (g_AvgLagThreshold == threshold)
-		return;
-
 	g_AvgLagThreshold = threshold;
 	g_pLagWindow = nullptr;
 	for (auto& entry : g_pEnvironmentToLua)
@@ -689,7 +708,8 @@ LUA_FUNCTION_STATIC(physenv_SetAvgLagThreshold)
 	if (!std::isfinite(threshold) || threshold < 0)
 		LUA->ArgError(1, "Expected a finite, non-negative threshold in milliseconds");
 
-	SetAvgLagThreshold(threshold);
+	if (threshold != g_AvgLagThreshold)
+		ResetLagWindows(threshold);
 	return 0;
 }
 
@@ -701,7 +721,55 @@ LUA_FUNCTION_STATIC(physenv_GetAvgLagThreshold)
 
 #if PHYSENV_INCLUDEIVPFALLBACK
 extern CGlobalVars* gpGlobals;
+static bool g_bForceLagPending = false;
 static Detouring::Hook detour_IVP_Event_Manager_Standard_simulate_time_events;
+
+static void ResetPhysicsLag()
+{
+	g_bForceLagPending = false;
+	ResetLagWindows(0);
+}
+
+static void BeginLagFrame(ILuaPhysicsEnvironment* pEnv)
+{
+	g_pLagWindow = &pEnv->lagWindow;
+	const bool trackAverage = g_AvgLagThreshold > 0 && gpGlobals->interval_per_tick >= MINIMUM_TICK_INTERVAL;
+	const int windowTicks = trackAverage ? MAX(1, TIME_TO_TICKS(CPhysicsLagWindow::WindowSeconds)) : 0;
+	g_pLagWindow->BeginFrame(g_AvgLagThreshold, gpGlobals->tickcount, windowTicks);
+}
+
+static void ReportPhysicsProfile(ILuaPhysicsEnvironment* pEnv)
+{
+	const auto report = pEnv->lagWindow.FinishProfile([pEnv](IPhysicsObject* object) {
+		return pEnv->HasObject(object);
+	});
+	const auto spikeSkip = pCurrentSkipType;
+	pCurrentSkipType = IVP_SkipType::IVP_None;
+	CallPhysicsLag(pEnv->lagWindow.AverageMs(), report.first, report.second, true);
+
+	// Lua can destroy the environment or reset the window in the hook.
+	if (g_pLagWindow && g_pIVPHolyLib.ShouldSkip())
+		pEnv->pendingSkip = pCurrentSkipType;
+	if (pCurrentSkipType == IVP_SkipType::IVP_None)
+		pCurrentSkipType = spikeSkip;
+}
+
+LUA_FUNCTION_STATIC(physenv_ForceCheckLag)
+{
+	if (!ThreadInMainThread())
+		LUA->ThrowError("ForceCheckLag must be called on the main thread");
+
+	if (g_pIsInPhysicsLagCall)
+		return 0;
+
+	// Outside a simulation, wait for the next actual step, even across paused ticks.
+	if (g_pLagWindow)
+		g_pLagWindow->StartProfile();
+	else
+		g_bForceLagPending = true;
+	return 0;
+}
+
 static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmanager, void* timemanager, void* environment, GMODSDK::IVP_Time time)
 {
 	auto simulate = detour_IVP_Event_Manager_Standard_simulate_time_events.GetTrampoline<Symbols::IVP_Event_Manager_Standard_simulate_time_events>();
@@ -714,7 +782,8 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 	pCurrentSkipType = IVP_SkipType::IVP_None;
 	CPhysicsEnvironment* pEnvironment = nullptr;
 	ILuaPhysicsEnvironment* pEnv = nullptr;
-	if (g_AvgLagThreshold > 0 && gpGlobals && gpGlobals->interval_per_tick >= MINIMUM_TICK_INTERVAL)
+	bool forced = false;
+	if (gpGlobals && ThreadInMainThread())
 	{
 		for (const auto& entry : g_pEnvironmentToLua)
 		{
@@ -725,9 +794,10 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 			pEnv = entry.second;
 			pCurrentSkipType = pEnv->pendingSkip;
 			pEnv->pendingSkip = IVP_SkipType::IVP_None;
-			g_pLagWindow = &pEnv->lagWindow;
-			const int windowTicks = TIME_TO_TICKS(CPhysicsLagWindow::WindowSeconds);
-			g_pLagWindow->BeginFrame(g_AvgLagThreshold, gpGlobals->tickcount, MAX(1, windowTicks));
+			BeginLagFrame(pEnv);
+			forced = g_bForceLagPending && g_pPhysics && entry.first == g_pPhysics->GetActiveEnvironmentByIndex(0);
+			if (forced)
+				g_pLagWindow->StartProfile();
 			break;
 		}
 	}
@@ -747,18 +817,10 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 		const auto elapsed = g_pLagWindow->EndFrame(end - start);
 		if (g_pLagWindow->IsProfiling())
 		{
-			auto report = g_pLagWindow->FinishProfile([pEnv](IPhysicsObject* object) {
-				return pEnv->HasObject(object);
-			});
-			const auto spikeSkip = pCurrentSkipType;
-			pCurrentSkipType = IVP_SkipType::IVP_None;
-			CallPhysicsLag(report.averageMs, report.first, report.second, true);
-
-			// The profiled step is complete. Apply a requested skip once on the next step.
-			if (g_pLagWindow && g_pIVPHolyLib.ShouldSkip())
-				pEnv->pendingSkip = pCurrentSkipType;
-			if (pCurrentSkipType == IVP_SkipType::IVP_None)
-				pCurrentSkipType = spikeSkip;
+			// Consume the request only after the profiled step completes.
+			if (forced)
+				g_bForceLagPending = false;
+			ReportPhysicsProfile(pEnv);
 			postTime = elapsed;
 		}
 		g_pLagWindow = nullptr;
@@ -1058,6 +1120,7 @@ void CPhysEnvModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerIn
 		Util::AddFunc(pLua, physenv_GetLagThreshold, "GetLagThreshold");
 		Util::AddFunc(pLua, physenv_SetAvgLagThreshold, "SetAvgLagThreshold");
 		Util::AddFunc(pLua, physenv_GetAvgLagThreshold, "GetAvgLagThreshold");
+		Util::AddFunc(pLua, physenv_ForceCheckLag, "ForceCheckLag");
 		Util::AddFunc(pLua, physenv_SetPhysSkipType, "SetPhysSkipType");
 		Util::AddFunc(pLua, physenv_GetPhysSkipType, "GetPhysSkipType");
 		Util::AddFunc(pLua, physenv_ShouldSkip, "ShouldSkip");
@@ -1073,7 +1136,7 @@ void CPhysEnvModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerIn
 void CPhysEnvModule::LuaShutdown(GarrysMod::Lua::ILuaInterface* pLua)
 {
 	if (pLua == g_Lua)
-		SetAvgLagThreshold(0);
+		ResetPhysicsLag();
 
 	if (Util::PushTable(pLua, "physenv"))
 	{
@@ -1081,6 +1144,7 @@ void CPhysEnvModule::LuaShutdown(GarrysMod::Lua::ILuaInterface* pLua)
 		Util::RemoveField(pLua, "GetLagThreshold");
 		Util::RemoveField(pLua, "SetAvgLagThreshold");
 		Util::RemoveField(pLua, "GetAvgLagThreshold");
+		Util::RemoveField(pLua, "ForceCheckLag");
 		Util::RemoveField(pLua, "SetPhysSkipType");
 		Util::RemoveField(pLua, "GetPhysSkipType");
 		Util::RemoveField(pLua, "ShouldSkip");
@@ -1276,7 +1340,7 @@ void CPhysEnvModule::InitDetour(bool bPreServer)
 
 void CPhysEnvModule::Shutdown()
 {
-	SetAvgLagThreshold(0);
+	ResetPhysicsLag();
 
 	//DeleteAll_ILuaPhysicsEnvironment(); // >:( Why did I add it here.... ToDo: Move this to LuaShutdown after verifying that it should be fine there.
 
