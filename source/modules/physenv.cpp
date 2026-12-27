@@ -8,6 +8,7 @@
 #include "module.h"
 #include "lua.h"
 #include <chrono>
+#include <cmath>
 //#include "sourcesdk/ivp_classes.h"
 #include <vphysics_interface.h>
 //#include "sourcesdk/cphysicsobject.h"
@@ -57,6 +58,120 @@ public:
 static CPhysEnvModule g_pPhysEnvModule;
 IModule* pPhysEnvModule = &g_pPhysEnvModule;
 
+// physenv.SetAvgLagThreshold(ms) enables a rolling average per environment.
+// Only profile collisions for the first step after the average reaches the threshold.
+class CPhysicsLagWindow
+{
+public:
+	using Clock = std::chrono::steady_clock;
+	using Duration = Clock::duration;
+	static constexpr int FrameCount = 32;
+
+	void BeginFrame(double thresholdMs)
+	{
+		m_HookTime = {};
+		if (!m_bFull)
+			return;
+
+		// Round to Lua's double precision before comparing, even with x87 extended registers.
+		const volatile double averageMs = std::chrono::duration<double, std::milli>(m_Total).count() / FrameCount;
+		const bool overloaded = thresholdMs > 0 && averageMs >= thresholdMs;
+		if (overloaded && !m_bOverloaded)
+		{
+			m_ProfileAverageMs = averageMs;
+			m_CollisionTime = {};
+		}
+		m_bOverloaded = overloaded;
+	}
+
+	bool IsProfiling() const { return m_ProfileAverageMs > 0; }
+
+	struct Report
+	{
+		double averageMs;
+		IPhysicsObject* first = nullptr;
+		IPhysicsObject* second = nullptr;
+	};
+
+	template <typename IsValid>
+	Report FinishProfile(IsValid isValid)
+	{
+		Report report{m_ProfileAverageMs};
+		m_ProfileAverageMs = 0;
+		Duration firstTime{}, secondTime{};
+		for (const auto& entry : m_Objects)
+		{
+			if (entry.second <= secondTime || !isValid(entry.first))
+				continue;
+
+			if (entry.second > firstTime)
+			{
+				report.second = report.first;
+				secondTime = firstTime;
+				report.first = entry.first;
+				firstTime = entry.second;
+			} else {
+				report.second = entry.first;
+				secondTime = entry.second;
+			}
+		}
+		m_Objects.clear();
+		return report;
+	}
+
+	void ExcludeHookTime(Duration elapsed)
+	{
+		m_HookTime += elapsed;
+	}
+
+	// IVP calls the collision functions recursively. Subtract time already charged
+	// to nested pairs and time spent in the Lua lag hook from the outer interval.
+	Clock::time_point CollisionTime(Clock::time_point now) const
+	{
+		return now - m_CollisionTime - m_HookTime;
+	}
+
+	void EndCollision(IPhysicsObject* first, IPhysicsObject* second, Clock::time_point start, Clock::time_point now)
+	{
+		auto elapsed = CollisionTime(now) - start;
+		m_CollisionTime += elapsed;
+		if (first)
+			m_Objects[first] += elapsed;
+		if (second && second != first)
+			m_Objects[second] += elapsed;
+	}
+
+	void RemoveObject(IPhysicsObject* object)
+	{
+		if (IsProfiling())
+			m_Objects.erase(object);
+	}
+
+	Duration EndFrame(Duration elapsed)
+	{
+		elapsed -= m_HookTime;
+		m_Total += elapsed - m_Frames[m_iFrame];
+		m_Frames[m_iFrame] = elapsed;
+		if (++m_iFrame == FrameCount)
+		{
+			m_iFrame = 0;
+			m_bFull = true;
+		}
+		return elapsed;
+	}
+
+private:
+	unordered_map<IPhysicsObject*, Duration> m_Objects;
+	double m_ProfileAverageMs = 0;
+	Duration m_HookTime{};
+	Duration m_CollisionTime{};
+	Duration m_Frames[FrameCount]{};
+	Duration m_Total{};
+	int m_iFrame = 0;
+	bool m_bFull = false;
+	bool m_bOverloaded = false;
+};
+
 enum class IVP_SkipType {
 	//IVP_NoCall = -2, // Were not in our expected simulation, so don't handle anything.
 	IVP_None = -1, // We didn't ask lua yet. So make the lua call.
@@ -67,7 +182,7 @@ enum class IVP_SkipType {
 	IVP_SkipSimulation,
 	IVP_LastSkipType,
 };
-static IVP_SkipType pCurrentSkipType = IVP_SkipType::IVP_None;
+static thread_local IVP_SkipType pCurrentSkipType = IVP_SkipType::IVP_None;
 
 #define TOSTRING( var ) var ? "true" : "false"
 
@@ -77,8 +192,11 @@ static inline void UnregisterPhysicsEnvironment(IPhysicsEnvironment* pEnv);
 void CheckPhysicsLag(CPhysicsObject* pObject1, CPhysicsObject* pObject2);
 
 static bool g_bReplacedIVP = false;
-static thread_local auto pCurrentTime = std::chrono::high_resolution_clock::now();
-static double pCurrentLagThreadshold = 100; // 100 ms
+using PhysicsClock = CPhysicsLagWindow::Clock;
+static thread_local auto pCurrentTime = PhysicsClock::now();
+static double g_LagThreshold = 100; // 100 ms
+static double g_AvgLagThreshold = 0;
+static thread_local CPhysicsLagWindow* g_pLagWindow = nullptr;
 static thread_local bool g_pIsInPhysicsLagCall = false;
 
 // RaphaelIT7 (ToDo): We should probably use a std::shared_mutex
@@ -136,7 +254,7 @@ public:
 
 	void SimulationBegin() IVPHolyLib_OVERRIDE
 	{
-		pCurrentTime = std::chrono::high_resolution_clock::now();
+		pCurrentTime = PhysicsClock::now();
 		pCurrentSkipType = IVP_SkipType::IVP_None;
 	}
 
@@ -155,77 +273,71 @@ static IVPHolyLib g_pIVPHolyLib;
 
 GMODPush_LuaClass(IPhysicsObject, GarrysMod::Lua::Type::PhysObj);
 
-//static Symbols::IVP_Mindist_Base_get_objects func_IVP_Mindist_Base_get_objects;
-void CheckPhysicsLag(CPhysicsObject* pObject1, CPhysicsObject* pObject2)
+static void CallPhysicsLag(double simulationTime, IPhysicsObject* pObject1, IPhysicsObject* pObject2, bool isAvg)
 {
-	if (pCurrentSkipType != IVP_SkipType::IVP_None || g_pIsInPhysicsLagCall) // We already have a skip type.
+	if (g_pIsInPhysicsLagCall || !Lua::PushHook("HolyLib:OnPhysicsLag"))
 		return;
 
-	auto pTime = std::chrono::high_resolution_clock::now();
-	auto pSimulationTime = std::chrono::duration_cast<std::chrono::milliseconds>(pTime - pCurrentTime).count();
-	if (pSimulationTime > pCurrentLagThreadshold)
+	g_Lua->PushNumber(simulationTime);
+	Push_IPhysicsObject(g_Lua, pObject1);
+	Push_IPhysicsObject(g_Lua, pObject2);
+	g_Lua->PushBool(isAvg);
+
+	g_pIsInPhysicsLagCall = true;
+	pCurrentTime = PhysicsClock::now();
+	if (g_Lua->CallFunctionProtected(5, 1, true))
 	{
-		if (Lua::PushHook("HolyLib:OnPhysicsLag"))
-		{
-			g_Lua->PushNumber((double)pSimulationTime);
+		int pType = (int)g_Lua->GetNumber(-1);
+		if (pType >= (int)IVP_SkipType::IVP_LastSkipType || pType < -1)
+			pType = (int)IVP_SkipType::IVP_NoSkip;
 
-			if (pObject1)
-			{
-				Push_IPhysicsObject(g_Lua, pObject1);
-			} else {
-				g_Lua->PushNil();
-			}
+		pCurrentSkipType = (IVP_SkipType)pType;
+		g_Lua->Pop(1);
+	}
+	g_pIsInPhysicsLagCall = false;
+}
 
-			if (pObject2)
-			{
-				Push_IPhysicsObject(g_Lua, pObject2);
-			} else {
-				g_Lua->PushNil();
-			}
+void CheckPhysicsLag(CPhysicsObject* pObject1, CPhysicsObject* pObject2)
+{
+	if (pCurrentSkipType != IVP_SkipType::IVP_None || g_pIsInPhysicsLagCall)
+		return;
 
-			g_pIsInPhysicsLagCall = true;
-			pCurrentTime = std::chrono::high_resolution_clock::now(); // Update timer.
-			if (g_Lua->CallFunctionProtected(4, 1, true))
-			{
-				int pType = (int)g_Lua->GetNumber(-1);
-				if (pType >= (int)IVP_SkipType::IVP_LastSkipType || pType < -1)
-					pType = (int)IVP_SkipType::IVP_NoSkip; // Invalid value. So we won't do shit.
-
-				pCurrentSkipType = (IVP_SkipType)pType;
-				g_Lua->Pop(1);
-
-				//g_pIVPHolyLib.SetShouldSkip(pCurrentSkipType != IVP_SkipType::IVP_None);
-			}
-			g_pIsInPhysicsLagCall = false;
-		}
+	auto now = PhysicsClock::now();
+	auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - pCurrentTime).count();
+	if (elapsed > g_LagThreshold)
+	{
+		CallPhysicsLag((double)elapsed, pObject1, pObject2, false);
+		if (g_pLagWindow)
+			g_pLagWindow->ExcludeHookTime(PhysicsClock::now() - now);
 	}
 }
 
 IPhysics* g_pPhysics = nullptr;
 static thread_local bool g_pIsInPostPhysicsLagCall = false;
-void PostPhysicsLag()
+static void PostPhysicsLag(CPhysicsEnvironment* pEnvironment, PhysicsClock::duration elapsed)
 {
 	if (pCurrentSkipType != IVP_SkipType::IVP_None && !g_pIsInPostPhysicsLagCall && Lua::PushHook("HolyLib:PostPhysicsLag"))
 	{
-		auto pTime = std::chrono::high_resolution_clock::now();
-		auto pSimulationTime = std::chrono::duration_cast<std::chrono::milliseconds>(pTime - pCurrentTime).count();
-		g_Lua->PushNumber((double)pSimulationTime);
+		g_Lua->PushNumber((double)std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
 
 		g_pIsInPostPhysicsLagCall = true;
-		// VERIFY: What if someone calls IPhysicsEnvironment:Simulate? I mean... it should kinda be fine... right?
-		// BUG: I hate that this is hard coded for the main environment... how the heck could one know which environment is lagging+
 		bool bPrevious = false;
-		CPhysicsEnvironment* pEnvironment = (CPhysicsEnvironment*)g_pPhysics->GetActiveEnvironmentByIndex(0);
+		const bool tracked = pEnvironment != nullptr;
+		if (!tracked)
+			pEnvironment = (CPhysicsEnvironment*)g_pPhysics->GetActiveEnvironmentByIndex(0);
+		else if (g_pEnvironmentToLua.find(pEnvironment) == g_pEnvironmentToLua.end())
+			pEnvironment = nullptr;
+
 		if (pEnvironment)
 		{
 			bPrevious = pEnvironment->IsInSimulation();
 			pEnvironment->m_inSimulation = false; // ToDo: Jolt needs support
 		}
 
-		pCurrentTime = std::chrono::high_resolution_clock::now(); // Update timer.
+		pCurrentTime = PhysicsClock::now(); // Update timer.
 		g_Lua->CallFunctionProtected(2, 0, true);
 
-		if (pEnvironment)
+		if (pEnvironment && (!tracked || g_pEnvironmentToLua.find(pEnvironment) != g_pEnvironmentToLua.end()))
 			pEnvironment->m_inSimulation = bPrevious;
 
 		g_pIsInPostPhysicsLagCall = false;
@@ -236,40 +348,55 @@ void PostPhysicsLag()
 static bool bIsJoltPhysics = false; // if were using jolt, a lot of things need to change.
 class IVP_Mindist;
 
+static Symbols::IVP_Mindist_Base_get_objects func_IVP_Mindist_Base_get_objects;
+class CCollisionTimer
+{
+public:
+	explicit CCollisionTimer(void* mindist, bool checkLag = true)
+	{
+		if (!func_IVP_Mindist_Base_get_objects || g_pIsInPhysicsLagCall)
+			return;
+		const bool profiling = g_pLagWindow && g_pLagWindow->IsProfiling();
+		if (!profiling && (!checkLag || pCurrentSkipType != IVP_SkipType::IVP_None))
+			return;
+
+		GMODSDK::IVP_Real_Object* objects[2] = {};
+		func_IVP_Mindist_Base_get_objects(mindist, objects);
+		m_pFirst = GetClientDataFromGModObject(objects[0]);
+		m_pSecond = GetClientDataFromGModObject(objects[1]);
+		if (checkLag)
+			CheckPhysicsLag(m_pFirst, m_pSecond);
+
+		if (profiling && g_pLagWindow && pCurrentSkipType != IVP_SkipType::IVP_SkipSimulation)
+			m_Start = g_pLagWindow->CollisionTime(PhysicsClock::now());
+	}
+
+	~CCollisionTimer()
+	{
+		if (m_Start != PhysicsClock::time_point{} && g_pLagWindow)
+			g_pLagWindow->EndCollision(m_pFirst, m_pSecond, m_Start, PhysicsClock::now());
+	}
+
+private:
+	CPhysicsObject* m_pFirst = nullptr;
+	CPhysicsObject* m_pSecond = nullptr;
+	PhysicsClock::time_point m_Start{};
+};
+
 static Detouring::Hook detour_IVP_Mindist_do_impact;
 static void hook_IVP_Mindist_do_impact(IVP_Mindist* mindist)
 {
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipImpact)
 		return;
 
+	CCollisionTimer timer(mindist, false);
 	detour_IVP_Mindist_do_impact.GetTrampoline<Symbols::IVP_Mindist_do_impact>()(mindist);
 }
 
-static Detouring::Hook detour_IVP_Event_Manager_Standard_simulate_time_events;
-static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmanager, void* timemanager, void* environment, GMODSDK::IVP_Time time)
-{
-	pCurrentTime = std::chrono::high_resolution_clock::now();
-	pCurrentSkipType = IVP_SkipType::IVP_None; // Idk if it can happen that something else sets it in the mean time but let's just be sure...
-
-	detour_IVP_Event_Manager_Standard_simulate_time_events.GetTrampoline<Symbols::IVP_Event_Manager_Standard_simulate_time_events>()(eventmanager, timemanager, environment, time);
-
-	PostPhysicsLag();
-	pCurrentSkipType = IVP_SkipType::IVP_None; // Reset it.
-}
-
-static Symbols::IVP_Mindist_Base_get_objects func_IVP_Mindist_Base_get_objects;
 static Detouring::Hook detour_IVP_Mindist_simulate_time_event;
 static void hook_IVP_Mindist_simulate_time_event(GMODSDK::IVP_Mindist* mindist, void* environment)
 {
-	
-	GMODSDK::IVP_Real_Object* pObjs[2] = {nullptr, nullptr};
-	if (func_IVP_Mindist_Base_get_objects)
-	{
-		func_IVP_Mindist_Base_get_objects(mindist, pObjs);
-
-		CheckPhysicsLag(GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
-	}
-
+	CCollisionTimer timer(mindist);
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
 		return;
 
@@ -279,14 +406,7 @@ static void hook_IVP_Mindist_simulate_time_event(GMODSDK::IVP_Mindist* mindist, 
 static Detouring::Hook detour_IVP_Mindist_update_exact_mindist_events;
 static void hook_IVP_Mindist_update_exact_mindist_events(GMODSDK::IVP_Mindist* mindist, GMODSDK::IVP_BOOL allow_hull_conversion, GMODSDK::IVP_MINDIST_EVENT_HINT event_hint)
 {
-	GMODSDK::IVP_Real_Object* pObjs[2] = {nullptr, nullptr};
-	if (func_IVP_Mindist_Base_get_objects)
-	{
-		func_IVP_Mindist_Base_get_objects(mindist, pObjs);
-
-		CheckPhysicsLag(GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
-	}
-
+	CCollisionTimer timer(mindist);
 	if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
 		return;
 
@@ -296,14 +416,7 @@ static void hook_IVP_Mindist_update_exact_mindist_events(GMODSDK::IVP_Mindist* m
 static Detouring::Hook detour_IVP_Mindist_Minimize_Solver_p_minimize_PP;
 static GMODSDK::IVP_MRC_TYPE hook_IVP_Mindist_Minimize_Solver_p_minimize_PP(GMODSDK::IVP_Mindist_Minimize_Solver* mindistMinimizeSolver, const GMODSDK::IVP_Compact_Edge *A, const GMODSDK::IVP_Compact_Edge *B, IVP_Cache_Ledge_Point *m_cache_A, IVP_Cache_Ledge_Point *m_cache_B)
 {
-	GMODSDK::IVP_Real_Object* pObjs[2] = {nullptr, nullptr};
-	if (func_IVP_Mindist_Base_get_objects)
-	{
-		func_IVP_Mindist_Base_get_objects(mindistMinimizeSolver->mindist, pObjs);
-
-		CheckPhysicsLag(GetClientDataFromGModObject(pObjs[0]), GetClientDataFromGModObject(pObjs[1]));
-	}
-
+	CCollisionTimer timer(mindistMinimizeSolver->mindist);
 	return detour_IVP_Mindist_Minimize_Solver_p_minimize_PP.GetTrampoline<Symbols::IVP_Mindist_Minimize_Solver_p_minimize_PP>()(mindistMinimizeSolver, A, B, m_cache_A, m_cache_B);
 }
 
@@ -345,14 +458,14 @@ static void* hook_CreateInterface(const char *pName, int *pReturnCode)
 
 LUA_FUNCTION_STATIC(physenv_SetLagThreshold)
 {
-	pCurrentLagThreadshold = LUA->CheckNumber(1);
+	g_LagThreshold = LUA->CheckNumber(1);
 
 	return 0;
 }
 
 LUA_FUNCTION_STATIC(physenv_GetLagThreshold)
 {
-	LUA->PushNumber(pCurrentLagThreadshold);
+	LUA->PushNumber(g_LagThreshold);
 
 	return 1;
 }
@@ -460,6 +573,9 @@ struct ILuaPhysicsEnvironment
 
 	~ILuaPhysicsEnvironment()
 	{
+		if (g_pLagWindow == &lagWindow)
+			g_pLagWindow = nullptr;
+
 		//g_pEnvironmentToLua.erase(g_pEnvironmentToLua.find(pEnvironment));
 #if defined(SYSTEM_WINDOWS) && PHYSENV_INCLUDEIVPFALLBACK
 		pEnvironmentProxy->DeInit();
@@ -495,6 +611,7 @@ struct ILuaPhysicsEnvironment
 
 	inline void UnregisterObject(IPhysicsObject* pObject)
 	{
+		lagWindow.RemoveObject(pObject);
 		auto it = pObjects.find(pObject);
 		if (it != pObjects.end())
 			pObjects.erase(it);
@@ -511,6 +628,8 @@ struct ILuaPhysicsEnvironment
 	unordered_set<IPhysicsObject*> pObjects;
 #endif
 	
+	CPhysicsLagWindow lagWindow;
+	IVP_SkipType pendingSkip = IVP_SkipType::IVP_None;
 	IPhysicsEnvironment* pEnvironment = nullptr;
 #if defined(SYSTEM_WINDOWS) && PHYSENV_INCLUDEIVPFALLBACK
 	std::unique_ptr<CPhysicsEnvironmentProxy> pEnvironmentProxy = nullptr;
@@ -518,6 +637,108 @@ struct ILuaPhysicsEnvironment
 	//CLuaPhysicsCollisionSolver* pCollisionSolver = nullptr;
 	//CLuaPhysicsCollisionEvent* pCollisionEvent = nullptr;
 };
+
+static void SetAvgLagThreshold(double threshold)
+{
+	if (g_AvgLagThreshold == threshold)
+		return;
+
+	g_AvgLagThreshold = threshold;
+	g_pLagWindow = nullptr;
+	for (auto& entry : g_pEnvironmentToLua)
+	{
+		entry.second->lagWindow = CPhysicsLagWindow{};
+		entry.second->pendingSkip = IVP_SkipType::IVP_None;
+	}
+}
+
+LUA_FUNCTION_STATIC(physenv_SetAvgLagThreshold)
+{
+	if (!ThreadInMainThread())
+		LUA->ThrowError("SetAvgLagThreshold must be called on the main thread");
+
+	double threshold = LUA->CheckNumber(1);
+	if (!std::isfinite(threshold) || threshold < 0)
+		LUA->ArgError(1, "Expected a finite, non-negative threshold in milliseconds");
+
+	SetAvgLagThreshold(threshold);
+	return 0;
+}
+
+LUA_FUNCTION_STATIC(physenv_GetAvgLagThreshold)
+{
+	LUA->PushNumber(g_AvgLagThreshold);
+	return 1;
+}
+
+#if PHYSENV_INCLUDEIVPFALLBACK
+static Detouring::Hook detour_IVP_Event_Manager_Standard_simulate_time_events;
+static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmanager, void* timemanager, void* environment, GMODSDK::IVP_Time time)
+{
+	auto simulate = detour_IVP_Event_Manager_Standard_simulate_time_events.GetTrampoline<Symbols::IVP_Event_Manager_Standard_simulate_time_events>();
+	if (g_pLagWindow || g_pIsInPhysicsLagCall || g_pIsInPostPhysicsLagCall)
+	{
+		simulate(eventmanager, timemanager, environment, time);
+		return;
+	}
+
+	pCurrentSkipType = IVP_SkipType::IVP_None;
+	CPhysicsEnvironment* pEnvironment = nullptr;
+	ILuaPhysicsEnvironment* pEnv = nullptr;
+	if (g_AvgLagThreshold > 0)
+	{
+		for (const auto& entry : g_pEnvironmentToLua)
+		{
+			if (static_cast<GMODSDK::CPhysicsEnvironment*>(entry.first)->GetIVPEnvironment() != environment)
+				continue;
+
+			pEnvironment = static_cast<CPhysicsEnvironment*>(entry.first);
+			pEnv = entry.second;
+			pCurrentSkipType = pEnv->pendingSkip;
+			pEnv->pendingSkip = IVP_SkipType::IVP_None;
+			g_pLagWindow = &pEnv->lagWindow;
+			g_pLagWindow->BeginFrame(g_AvgLagThreshold);
+			break;
+		}
+	}
+
+	// The spike timer can be reset by Lua multiple times within a single step.
+	const bool applyingSkip = pCurrentSkipType != IVP_SkipType::IVP_None;
+	const auto start = PhysicsClock::now();
+	pCurrentTime = start;
+	simulate(eventmanager, timemanager, environment, time);
+	if (!g_pLagWindow && pCurrentSkipType == IVP_SkipType::IVP_None)
+		return;
+
+	const auto end = PhysicsClock::now();
+	auto postTime = end - pCurrentTime;
+	if (g_pLagWindow)
+	{
+		const auto elapsed = g_pLagWindow->EndFrame(end - start);
+		if (g_pLagWindow->IsProfiling())
+		{
+			auto report = g_pLagWindow->FinishProfile([pEnv](IPhysicsObject* object) {
+				return pEnv->HasObject(object);
+			});
+			const auto spikeSkip = pCurrentSkipType;
+			pCurrentSkipType = IVP_SkipType::IVP_None;
+			CallPhysicsLag(report.averageMs, report.first, report.second, true);
+
+			// The profiled step is complete. Apply a requested skip once on the next step.
+			if (g_pLagWindow && g_pIVPHolyLib.ShouldSkip())
+				pEnv->pendingSkip = pCurrentSkipType;
+			if (pCurrentSkipType == IVP_SkipType::IVP_None)
+				pCurrentSkipType = spikeSkip;
+			postTime = elapsed;
+		}
+		g_pLagWindow = nullptr;
+	}
+
+	if (!applyingSkip)
+		PostPhysicsLag(pEnvironment, postTime);
+	pCurrentSkipType = IVP_SkipType::IVP_None;
+}
+#endif
 
 /*
  * If it already exists it won't register it & just returns the existing one.
@@ -805,6 +1026,8 @@ void CPhysEnvModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerIn
 	{
 		Util::AddFunc(pLua, physenv_SetLagThreshold, "SetLagThreshold");
 		Util::AddFunc(pLua, physenv_GetLagThreshold, "GetLagThreshold");
+		Util::AddFunc(pLua, physenv_SetAvgLagThreshold, "SetAvgLagThreshold");
+		Util::AddFunc(pLua, physenv_GetAvgLagThreshold, "GetAvgLagThreshold");
 		Util::AddFunc(pLua, physenv_SetPhysSkipType, "SetPhysSkipType");
 		Util::AddFunc(pLua, physenv_GetPhysSkipType, "GetPhysSkipType");
 		Util::AddFunc(pLua, physenv_ShouldSkip, "ShouldSkip");
@@ -819,10 +1042,15 @@ void CPhysEnvModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerIn
 
 void CPhysEnvModule::LuaShutdown(GarrysMod::Lua::ILuaInterface* pLua)
 {
+	if (pLua == g_Lua)
+		SetAvgLagThreshold(0);
+
 	if (Util::PushTable(pLua, "physenv"))
 	{
 		Util::RemoveField(pLua, "SetLagThreshold");
 		Util::RemoveField(pLua, "GetLagThreshold");
+		Util::RemoveField(pLua, "SetAvgLagThreshold");
+		Util::RemoveField(pLua, "GetAvgLagThreshold");
 		Util::RemoveField(pLua, "SetPhysSkipType");
 		Util::RemoveField(pLua, "GetPhysSkipType");
 		Util::RemoveField(pLua, "ShouldSkip");
@@ -1018,6 +1246,8 @@ void CPhysEnvModule::InitDetour(bool bPreServer)
 
 void CPhysEnvModule::Shutdown()
 {
+	SetAvgLagThreshold(0);
+
 	//DeleteAll_ILuaPhysicsEnvironment(); // >:( Why did I add it here.... ToDo: Move this to LuaShutdown after verifying that it should be fine there.
 
 	// What tf are we even doing here....
