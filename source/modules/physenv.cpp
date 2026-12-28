@@ -7,8 +7,10 @@
 #include "LuaInterface.h"
 #include "module.h"
 #include "lua.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <vector>
 //#include "sourcesdk/ivp_classes.h"
 #include <vphysics_interface.h>
@@ -50,6 +52,7 @@ class CPhysEnvModule : public IModule
 public:
 	void Init(CreateInterfaceFn* appfn, CreateInterfaceFn* gamefn) override;
 	void LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerInit) override;
+	void LuaThink(GarrysMod::Lua::ILuaInterface* pLua) override;
 	void LuaShutdown(GarrysMod::Lua::ILuaInterface* pLua) override;
 	void InitDetour(bool bPreServer) override;
 	void Shutdown() override;
@@ -61,25 +64,32 @@ static CPhysEnvModule g_pPhysEnvModule;
 IModule* pPhysEnvModule = &g_pPhysEnvModule;
 
 // physenv.SetAvgLagThreshold(ms) enables a five-second rolling average per environment.
-// Profile collisions for one step on a threshold crossing or an explicit Lua request.
+// Automatic reports and explicit queries share collision timers and keep separate results.
 class CPhysicsLagWindow
 {
 public:
 	using Clock = std::chrono::steady_clock;
 	using Duration = Clock::duration;
+	using Costs = unordered_map<IPhysicsObject*, Duration>;
+	using ObjectPair = std::pair<IPhysicsObject*, IPhysicsObject*>;
+	struct Contact
+	{
+		ObjectPair objects;
+		Duration cost;
+	};
+	struct Step
+	{
+		Duration simulation;
+		Duration total;
+		std::vector<Contact> contacts;
+	};
 	static constexpr float WindowSeconds = 5.0f;
 
 	void BeginFrame(double thresholdMs, int tick, size_t windowTicks)
 	{
 		m_HookTime = {};
-		// With AVG disabled, a forced profile reports just this tick's time.
-		if (!windowTicks && m_Ticks.empty())
-		{
-			if (tick != m_iTick)
-				m_TickTime = {};
-			m_iTick = tick;
+		if (!windowTicks)
 			return;
-		}
 
 		if (windowTicks != m_Ticks.size() || tick < m_iTick || (int64_t)tick - m_iTick > (int64_t)windowTicks)
 		{
@@ -121,56 +131,76 @@ public:
 
 	double AverageMs() const
 	{
-		// Forced reports also work while the five-second window is filling.
-		const auto total = m_bFull ? m_Total : m_Total + m_TickTime;
-		const size_t count = m_bFull ? m_Ticks.size() : m_iNext + 1;
 		// Round to Lua's double precision even on x87.
-		const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(total).count();
-		const volatile double averageMs = totalNs / (count * 1'000'000.0);
+		const auto totalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(m_Total).count();
+		const volatile double averageMs = totalNs / (m_Ticks.size() * 1'000'000.0);
 		return averageMs;
 	}
 
-	void StartProfile()
+	void StartProfile(bool collectPairs = false)
 	{
-		if (m_bProfiling)
-			return;
-
+		m_bCollectPairs = collectPairs;
 		m_bProfiling = true;
 		m_CollisionTime = {};
 	}
 
 	bool IsProfiling() const { return m_bProfiling; }
+	const Costs& ObjectCosts() const { return m_Objects; }
 
-	struct Report
+	Step GetStep(Duration elapsed) const
 	{
-		IPhysicsObject* first = nullptr;
-		IPhysicsObject* second = nullptr;
-	};
+		// Keep the full denominator even when some pairs have disappeared or are omitted.
+		Step step{elapsed, m_CollisionTime, {}};
+		if (m_bCollectPairs)
+		{
+			step.contacts.reserve(m_Pairs.size());
+			for (const auto& entry : m_Pairs)
+			{
+				if (m_Objects.count(entry.first.first) && m_Objects.count(entry.first.second))
+					step.contacts.push_back({entry.first, entry.second});
+			}
+			const size_t limit = std::min<size_t>(32, step.contacts.size());
+			std::partial_sort(step.contacts.begin(), step.contacts.begin() + limit, step.contacts.end(),
+				[](const Contact& a, const Contact& b) { return a.cost > b.cost; });
+			step.contacts.resize(limit);
+		}
+		return step;
+	}
+
+	using RankedObject = std::pair<IPhysicsObject*, Duration>;
 
 	template <typename IsValid>
-	Report FinishProfile(IsValid isValid)
+	static std::vector<RankedObject> Rank(const Costs& costs, bool all, IsValid isValid)
 	{
-		Report report;
-		m_bProfiling = false;
-		Duration firstTime{}, secondTime{};
-		for (const auto& entry : m_Objects)
+		std::vector<RankedObject> ranked;
+		ranked.reserve(all ? costs.size() : 2);
+		for (const auto& entry : costs)
 		{
-			if (entry.second <= secondTime || !isValid(entry.first))
+			if (!all && ranked.size() == 2 && entry.second <= ranked.back().second)
 				continue;
-
-			if (entry.second > firstTime)
-			{
-				report.second = report.first;
-				secondTime = firstTime;
-				report.first = entry.first;
-				firstTime = entry.second;
-			} else {
-				report.second = entry.first;
-				secondTime = entry.second;
-			}
+			if (!entry.first || !isValid(entry.first))
+				continue;
+			if (all || ranked.size() < 2)
+				ranked.push_back(entry);
+			else
+				ranked.back() = entry;
+			if (!all && ranked.front().second < ranked.back().second)
+				std::swap(ranked.front(), ranked.back());
 		}
+		if (all)
+			std::sort(ranked.begin(), ranked.end(), [](const RankedObject& a, const RankedObject& b) {
+				return a.second > b.second;
+			});
+		return ranked;
+	}
+
+	void FinishProfile()
+	{
+		m_bProfiling = false;
+		m_bCollectPairs = false;
+		m_Pairs.clear();
+		m_Removed.clear();
 		m_Objects.clear();
-		return report;
 	}
 
 	void ExcludeHookTime(Duration elapsed)
@@ -189,28 +219,53 @@ public:
 	{
 		auto elapsed = CollisionTime(now) - start;
 		m_CollisionTime += elapsed;
+		if (elapsed <= Duration::zero())
+			return;
+		if (!m_Removed.empty())
+		{
+			if (m_Removed.count(first))
+				first = nullptr;
+			if (m_Removed.count(second))
+				second = nullptr;
+		}
 		if (first)
 			m_Objects[first] += elapsed;
 		if (second && second != first)
 			m_Objects[second] += elapsed;
+		if (m_bCollectPairs && first && second && first != second)
+		{
+			if (std::less<IPhysicsObject*>{}(second, first))
+				std::swap(first, second);
+			m_Pairs[{first, second}] += elapsed;
+			// Bound diagnostic memory under heavy load. Never infer ownership from a truncated step.
+			if (m_Pairs.size() > 8192)
+				m_bCollectPairs = false;
+		}
 	}
 
 	void RemoveObject(IPhysicsObject* object)
 	{
 		if (IsProfiling())
+		{
 			m_Objects.erase(object);
+			m_Removed.insert(object);
+		}
 	}
 
 	Duration EndFrame(Duration elapsed)
 	{
 		elapsed -= m_HookTime;
-		m_TickTime += elapsed;
+		if (!m_Ticks.empty())
+			m_TickTime += elapsed;
 		return elapsed;
 	}
 
 private:
-	unordered_map<IPhysicsObject*, Duration> m_Objects;
+	Costs m_Objects;
+	unordered_map<ObjectPair, Duration> m_Pairs;
+	unordered_set<IPhysicsObject*> m_Removed;
 	bool m_bProfiling = false;
+	bool m_bCollectPairs = false;
 	Duration m_HookTime{};
 	Duration m_CollisionTime{};
 	std::vector<Duration> m_Ticks;
@@ -404,14 +459,18 @@ class CCollisionTimer
 public:
 	explicit CCollisionTimer(void* mindist, bool checkLag = true)
 	{
-		if (!func_IVP_Mindist_Base_get_objects || g_pIsInPhysicsLagCall)
+		if (!mindist || g_pIsInPhysicsLagCall)
 			return;
 		const bool profiling = g_pLagWindow && g_pLagWindow->IsProfiling();
 		if (!profiling && (!checkLag || pCurrentSkipType != IVP_SkipType::IVP_None))
 			return;
 
 		GMODSDK::IVP_Real_Object* objects[2] = {};
-		func_IVP_Mindist_Base_get_objects(mindist, objects);
+		// Stripped Linux builds still expose get_objects through IVP_Collision.
+		if (func_IVP_Mindist_Base_get_objects)
+			func_IVP_Mindist_Base_get_objects(mindist, objects);
+		else
+			static_cast<GMODSDK::IVP_Collision*>(mindist)->get_objects(objects);
 		m_pFirst = GetClientDataFromGModObject(objects[0]);
 		m_pSecond = GetClientDataFromGModObject(objects[1]);
 		if (checkLag)
@@ -434,12 +493,16 @@ private:
 };
 
 static Detouring::Hook detour_IVP_Mindist_do_impact;
+static bool g_bCheckSpikesOnImpact = false;
 static void hook_IVP_Mindist_do_impact(IVP_Mindist* mindist)
 {
-	if (pCurrentSkipType == IVP_SkipType::IVP_SkipImpact)
+	if (pCurrentSkipType == IVP_SkipType::IVP_SkipImpact ||
+		(g_bCheckSpikesOnImpact && pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation))
 		return;
 
-	CCollisionTimer timer(mindist, false);
+	CCollisionTimer timer(mindist, g_bCheckSpikesOnImpact);
+	if (g_bCheckSpikesOnImpact && g_pIVPHolyLib.ShouldSkip())
+		return;
 	detour_IVP_Mindist_do_impact.GetTrampoline<Symbols::IVP_Mindist_do_impact>()(mindist);
 }
 
@@ -600,6 +663,33 @@ public:
 
 #if PHYSENV_INCLUDEIVPFALLBACK
 static inline void RegisterPhysicsObject(ILuaPhysicsEnvironment* pEnv, IPhysicsObject* pObject);
+
+struct LagObjectRequest
+{
+	ILuaPhysicsEnvironment* environment;
+	int remaining;
+	bool all;
+	int callback;
+	CPhysicsLagWindow::Costs costs;
+	std::vector<CPhysicsLagWindow::Step> steps;
+
+	void RemoveObject(IPhysicsObject* object)
+	{
+		if (!costs.erase(object))
+			return;
+
+		// A newly created object can reuse the same address before the callback.
+		for (auto& step : steps)
+		{
+			auto& contacts = step.contacts;
+			contacts.erase(std::remove_if(contacts.begin(), contacts.end(), [object](const auto& contact) {
+				return contact.objects.first == object || contact.objects.second == object;
+			}), contacts.end());
+		}
+	}
+};
+
+static std::vector<LagObjectRequest> g_LagRequests;
 #endif
 struct ILuaPhysicsEnvironment
 {
@@ -625,6 +715,17 @@ struct ILuaPhysicsEnvironment
 	{
 		if (g_pLagWindow == &lagWindow)
 			g_pLagWindow = nullptr;
+
+		for (auto& request : g_LagRequests)
+		{
+			if (request.environment == this)
+			{
+				request.environment = nullptr;
+				request.remaining = 0;
+				request.costs.clear();
+				request.steps.clear();
+			}
+		}
 
 		//g_pEnvironmentToLua.erase(g_pEnvironmentToLua.find(pEnvironment));
 #if defined(SYSTEM_WINDOWS) && PHYSENV_INCLUDEIVPFALLBACK
@@ -662,6 +763,11 @@ struct ILuaPhysicsEnvironment
 	inline void UnregisterObject(IPhysicsObject* pObject)
 	{
 		lagWindow.RemoveObject(pObject);
+		for (auto& request : g_LagRequests)
+		{
+			if (request.environment == this)
+				request.RemoveObject(pObject);
+		}
 		auto it = pObjects.find(pObject);
 		if (it != pObjects.end())
 			pObjects.erase(it);
@@ -721,12 +827,18 @@ LUA_FUNCTION_STATIC(physenv_GetAvgLagThreshold)
 
 #if PHYSENV_INCLUDEIVPFALLBACK
 extern CGlobalVars* gpGlobals;
-static bool g_bForceLagPending = false;
 static Detouring::Hook detour_IVP_Event_Manager_Standard_simulate_time_events;
+static Detouring::Hook detour_CPhysicsEnvironment_DestroyObject;
+static Detouring::Hook detour_CPhysicsEnvironment_D2;
 
 static void ResetPhysicsLag()
 {
-	g_bForceLagPending = false;
+	if (g_Lua)
+	{
+		for (const auto& request : g_LagRequests)
+			Util::ReferenceFree(g_Lua, request.callback, "physenv.GetLagObjects shutdown");
+	}
+	g_LagRequests.clear();
 	ResetLagWindows(0);
 }
 
@@ -738,14 +850,48 @@ static void BeginLagFrame(ILuaPhysicsEnvironment* pEnv)
 	g_pLagWindow->BeginFrame(g_AvgLagThreshold, gpGlobals->tickcount, windowTicks);
 }
 
-static void ReportPhysicsProfile(ILuaPhysicsEnvironment* pEnv)
+static void FinishPhysicsProfile(ILuaPhysicsEnvironment* pEnv, bool reportAverage, size_t requestCount, PhysicsClock::duration elapsed)
 {
-	const auto report = pEnv->lagWindow.FinishProfile([pEnv](IPhysicsObject* object) {
+	auto& window = pEnv->lagWindow;
+	if (requestCount)
+	{
+		const auto step = window.GetStep(elapsed);
+		for (size_t i = 0; i < requestCount; ++i)
+		{
+			auto& request = g_LagRequests[i];
+			if (request.environment != pEnv || !request.remaining)
+				continue;
+
+			for (const auto& entry : window.ObjectCosts())
+			{
+				if (pEnv->HasObject(entry.first))
+					request.costs[entry.first] += entry.second;
+			}
+			if (request.all)
+				request.steps.push_back(step);
+			if (--request.remaining == 0 && request.all)
+			{
+				// Include sleeping and non-colliding bodies at the end of the ranking.
+				for (auto* object : pEnv->pObjects)
+					request.costs.try_emplace(object);
+			}
+		}
+	}
+
+	if (!reportAverage)
+	{
+		window.FinishProfile();
+		return;
+	}
+
+	const auto ranked = window.Rank(window.ObjectCosts(), false, [pEnv](IPhysicsObject* object) {
 		return pEnv->HasObject(object);
 	});
+	window.FinishProfile();
 	const auto spikeSkip = pCurrentSkipType;
 	pCurrentSkipType = IVP_SkipType::IVP_None;
-	CallPhysicsLag(pEnv->lagWindow.AverageMs(), report.first, report.second, true);
+	CallPhysicsLag(window.AverageMs(), ranked.empty() ? nullptr : ranked[0].first,
+		ranked.size() < 2 ? nullptr : ranked[1].first, true);
 
 	// Lua can destroy the environment or reset the window in the hook.
 	if (g_pLagWindow && g_pIVPHolyLib.ShouldSkip())
@@ -754,20 +900,131 @@ static void ReportPhysicsProfile(ILuaPhysicsEnvironment* pEnv)
 		pCurrentSkipType = spikeSkip;
 }
 
-LUA_FUNCTION_STATIC(physenv_ForceCheckLag)
+// GetLagObjects(steps, all, callback) -> true or false, reason
+// callback(PhysObj[], milliseconds[], steps[]). Each object receives the full
+// cost of its collisions; steps[i].pairs counts each pair once (top 32, all only).
+LUA_FUNCTION_STATIC(physenv_GetLagObjects)
 {
-	if (!ThreadInMainThread())
-		LUA->ThrowError("ForceCheckLag must be called on the main thread");
+	if (!ThreadInMainThread() || LUA != g_Lua)
+		LUA->ThrowError("GetLagObjects must be called on the main server Lua state");
 
-	if (g_pIsInPhysicsLagCall)
-		return 0;
+	const double steps = LUA->CheckNumber(1);
+	if (!std::isfinite(steps) || steps < 1 || steps > 128 || std::floor(steps) != steps)
+		LUA->ArgError(1, "Expected an integer number of physics steps from 1 to 128");
+	LUA->CheckType(2, GarrysMod::Lua::Type::Bool);
+	LUA->CheckType(3, GarrysMod::Lua::Type::Function);
 
-	// Outside a simulation, wait for the next actual step, even across paused ticks.
-	if (g_pLagWindow)
-		g_pLagWindow->StartProfile();
-	else
-		g_bForceLagPending = true;
-	return 0;
+	// A lag hook must investigate the environment which triggered it.
+	auto it = g_pIsInPhysicsLagCall && g_pLagWindow
+		? std::find_if(g_pEnvironmentToLua.begin(), g_pEnvironmentToLua.end(), [](const auto& entry) {
+			return &entry.second->lagWindow == g_pLagWindow;
+		})
+		: g_pEnvironmentToLua.find(g_pPhysics ? g_pPhysics->GetActiveEnvironmentByIndex(0) : nullptr);
+	if (!gpGlobals || it == g_pEnvironmentToLua.end() ||
+		!detour_CPhysicsEnvironment_DestroyObject.IsEnabled() || !detour_CPhysicsEnvironment_D2.IsEnabled() ||
+		!detour_IVP_Mindist_do_impact.IsEnabled() ||
+		!detour_IVP_Event_Manager_Standard_simulate_time_events.IsEnabled())
+	{
+		LUA->PushBool(false);
+		LUA->PushString("IVP collision profiling is unavailable");
+		return 2;
+	}
+	if (g_LagRequests.size() >= 8)
+	{
+		LUA->PushBool(false);
+		LUA->PushString("Too many pending physics profiles");
+		return 2;
+	}
+
+	const bool all = LUA->GetBool(2);
+	LUA->Push(3);
+	int callback = Util::ReferenceCreate(LUA, "physenv.GetLagObjects");
+	g_LagRequests.push_back({it->second, (int)steps, all, callback, {}, {}});
+	LUA->PushBool(true);
+	return 1;
+}
+
+static double ToLagMilliseconds(PhysicsClock::duration elapsed)
+{
+	return std::chrono::duration<double, std::milli>(elapsed).count();
+}
+
+static void PushLagResults(GarrysMod::Lua::ILuaInterface* pLua, const LagObjectRequest& request)
+{
+	const auto ranked = CPhysicsLagWindow::Rank(request.costs, request.all, [&request](IPhysicsObject* object) {
+		return request.environment && request.environment->HasObject(object);
+	});
+
+	// callback(objects, milliseconds, steps); pair indices refer to the first array.
+	unordered_map<IPhysicsObject*, int> indices;
+	pLua->PreCreateTable((int)ranked.size(), 0);
+	pLua->PreCreateTable((int)ranked.size(), 0);
+	int index = 0;
+	for (const auto& entry : ranked)
+	{
+		++index;
+		Push_IPhysicsObject(pLua, entry.first);
+		Lua::RawSetI(pLua, -3, index);
+		pLua->PushNumber(ToLagMilliseconds(entry.second));
+		Lua::RawSetI(pLua, -2, index);
+		if (request.all && entry.second > PhysicsClock::duration::zero())
+			indices.emplace(entry.first, index);
+	}
+
+	pLua->PreCreateTable((int)request.steps.size(), 0);
+	int stepIndex = 0;
+	for (const auto& step : request.steps)
+	{
+		pLua->PreCreateTable(0, 3);
+		pLua->PushNumber(ToLagMilliseconds(step.simulation));
+		pLua->SetField(-2, "simulationMs");
+		pLua->PushNumber(ToLagMilliseconds(step.total));
+		pLua->SetField(-2, "totalMs");
+		pLua->PreCreateTable((int)step.contacts.size(), 0);
+		int pairIndex = 0;
+		for (const auto& contact : step.contacts)
+		{
+			auto first = indices.find(contact.objects.first);
+			auto second = indices.find(contact.objects.second);
+			if (first == indices.end() || second == indices.end())
+				continue;
+			pLua->PreCreateTable(0, 3);
+			pLua->PushNumber(first->second);
+			pLua->SetField(-2, "first");
+			pLua->PushNumber(second->second);
+			pLua->SetField(-2, "second");
+			pLua->PushNumber(ToLagMilliseconds(contact.cost));
+			pLua->SetField(-2, "ms");
+			Lua::RawSetI(pLua, -2, ++pairIndex);
+		}
+		pLua->SetField(-2, "pairs");
+		Lua::RawSetI(pLua, -2, ++stepIndex);
+	}
+}
+
+void CPhysEnvModule::LuaThink(GarrysMod::Lua::ILuaInterface* pLua)
+{
+	VPROF_BUDGET("HolyLib - CPhysEnvModule::LuaThink", VPROF_BUDGETGROUP_HOLYLIB);
+
+	if (pLua != g_Lua || !ThreadInMainThread() || g_pLagWindow || g_pIsInPhysicsLagCall || g_pIsInPostPhysicsLagCall)
+		return;
+
+	// Run outside IVP. A callback may delete bodies, enqueue work or disable the module.
+	while (true)
+	{
+		auto it = std::find_if(g_LagRequests.begin(), g_LagRequests.end(), [](const auto& request) {
+			return request.remaining == 0;
+		});
+		if (it == g_LagRequests.end())
+			break;
+
+		auto request = std::move(*it);
+		g_LagRequests.erase(it);
+		Lua::ReferencePush(pLua, request.callback);
+		Util::ReferenceFree(pLua, request.callback, "physenv.GetLagObjects completed");
+		PushLagResults(pLua, request);
+		pLua->CallFunctionProtected(3, 0, true);
+	}
 }
 
 static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmanager, void* timemanager, void* environment, GMODSDK::IVP_Time time)
@@ -782,7 +1039,8 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 	pCurrentSkipType = IVP_SkipType::IVP_None;
 	CPhysicsEnvironment* pEnvironment = nullptr;
 	ILuaPhysicsEnvironment* pEnv = nullptr;
-	bool forced = false;
+	bool reportAverage = false;
+	size_t requestCount = 0;
 	if (gpGlobals && ThreadInMainThread())
 	{
 		for (const auto& entry : g_pEnvironmentToLua)
@@ -795,9 +1053,20 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 			pCurrentSkipType = pEnv->pendingSkip;
 			pEnv->pendingSkip = IVP_SkipType::IVP_None;
 			BeginLagFrame(pEnv);
-			forced = g_bForceLagPending && g_pPhysics && entry.first == g_pPhysics->GetActiveEnvironmentByIndex(0);
-			if (forced)
-				g_pLagWindow->StartProfile();
+			reportAverage = g_pLagWindow->IsProfiling();
+			// Requests made inside this simulation begin with the next complete step.
+			bool collectPairs = false;
+			for (const auto& request : g_LagRequests)
+			{
+				if (request.environment != pEnv || !request.remaining)
+					continue;
+				requestCount = g_LagRequests.size();
+				collectPairs |= request.all;
+			}
+			if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
+				requestCount = 0;
+			if (requestCount)
+				g_pLagWindow->StartProfile(collectPairs);
 			break;
 		}
 	}
@@ -817,11 +1086,9 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 		const auto elapsed = g_pLagWindow->EndFrame(end - start);
 		if (g_pLagWindow->IsProfiling())
 		{
-			// Consume the request only after the profiled step completes.
-			if (forced)
-				g_bForceLagPending = false;
-			ReportPhysicsProfile(pEnv);
-			postTime = elapsed;
+			FinishPhysicsProfile(pEnv, reportAverage, requestCount, elapsed);
+			if (reportAverage)
+				postTime = elapsed;
 		}
 		g_pLagWindow = nullptr;
 	}
@@ -911,7 +1178,6 @@ static inline ILuaPhysicsEnvironment* GetPhysicsObjectLuaEnvironment(IPhysicsObj
  *				Inside the engine there most likely would also be a CPhysicsObject::SetEnvironment method that would need to be added and called at all points, were it uses m_objects.AddToTail()
  */
 #if PHYSENV_INCLUDEIVPFALLBACK
-static Detouring::Hook detour_CPhysicsEnvironment_DestroyObject;
 void hook_CPhysicsEnvironment_DestroyObject(GMODSDK::CPhysicsEnvironment* pEnvironment, IPhysicsObject* pObject)
 {
 	int foundIndex = -1;
@@ -1050,7 +1316,6 @@ IPhysicsObject* hook_CPhysicsEnvironment_CreatePolyObject(IPhysicsEnvironment* p
 	return pObject;
 }
 
-static Detouring::Hook detour_CPhysicsEnvironment_D2;
 void hook_CPhysicsEnvironment_D2(IPhysicsEnvironment* pEnv)
 {
 	UnregisterPhysicsEnvironment(pEnv);
@@ -1120,7 +1385,7 @@ void CPhysEnvModule::LuaInit(GarrysMod::Lua::ILuaInterface* pLua, bool bServerIn
 		Util::AddFunc(pLua, physenv_GetLagThreshold, "GetLagThreshold");
 		Util::AddFunc(pLua, physenv_SetAvgLagThreshold, "SetAvgLagThreshold");
 		Util::AddFunc(pLua, physenv_GetAvgLagThreshold, "GetAvgLagThreshold");
-		Util::AddFunc(pLua, physenv_ForceCheckLag, "ForceCheckLag");
+		Util::AddFunc(pLua, physenv_GetLagObjects, "GetLagObjects");
 		Util::AddFunc(pLua, physenv_SetPhysSkipType, "SetPhysSkipType");
 		Util::AddFunc(pLua, physenv_GetPhysSkipType, "GetPhysSkipType");
 		Util::AddFunc(pLua, physenv_ShouldSkip, "ShouldSkip");
@@ -1144,7 +1409,7 @@ void CPhysEnvModule::LuaShutdown(GarrysMod::Lua::ILuaInterface* pLua)
 		Util::RemoveField(pLua, "GetLagThreshold");
 		Util::RemoveField(pLua, "SetAvgLagThreshold");
 		Util::RemoveField(pLua, "GetAvgLagThreshold");
-		Util::RemoveField(pLua, "ForceCheckLag");
+		Util::RemoveField(pLua, "GetLagObjects");
 		Util::RemoveField(pLua, "SetPhysSkipType");
 		Util::RemoveField(pLua, "GetPhysSkipType");
 		Util::RemoveField(pLua, "ShouldSkip");
@@ -1312,8 +1577,10 @@ void CPhysEnvModule::InitDetour(bool bPreServer)
 			(void*)hook_IVP_OV_Element_remove_oo_collision, m_pID
 		);
 
+		g_bCheckSpikesOnImpact = !detour_IVP_Mindist_simulate_time_event.IsEnabled() &&
+			!detour_IVP_Mindist_update_exact_mindist_events.IsEnabled() &&
+			!detour_IVP_Mindist_Minimize_Solver_p_minimize_PP.IsEnabled();
 		func_IVP_Mindist_Base_get_objects = (Symbols::IVP_Mindist_Base_get_objects)Detour::GetFunction(vphysics_loader.GetModule(), Symbols::IVP_Mindist_Base_get_objectsSym);
-		Detour::CheckFunction((void*)func_IVP_Mindist_Base_get_objects, "IVP_Mindist_Base::get_objects");
 	}
 #endif
 #endif
