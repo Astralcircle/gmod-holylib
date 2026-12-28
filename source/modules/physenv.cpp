@@ -125,7 +125,7 @@ public:
 
 		const bool overloaded = thresholdMs > 0 && AverageMs() >= thresholdMs;
 		if (overloaded && !m_bOverloaded)
-			StartProfile();
+			StartProfile(true);
 		m_bOverloaded = overloaded;
 	}
 
@@ -137,7 +137,7 @@ public:
 		return averageMs;
 	}
 
-	void StartProfile(bool collectPairs = false)
+	void StartProfile(bool collectPairs)
 	{
 		m_bCollectPairs = collectPairs;
 		m_bProfiling = true;
@@ -853,29 +853,28 @@ static void BeginLagFrame(ILuaPhysicsEnvironment* pEnv)
 static void FinishPhysicsProfile(ILuaPhysicsEnvironment* pEnv, bool reportAverage, size_t requestCount, PhysicsClock::duration elapsed)
 {
 	auto& window = pEnv->lagWindow;
-	if (requestCount)
-	{
-		const auto step = window.GetStep(elapsed);
-		for (size_t i = 0; i < requestCount; ++i)
+	const auto step = window.GetStep(elapsed);
+	auto captureStep = [&](LagObjectRequest& request) {
+		for (const auto& entry : window.ObjectCosts())
 		{
-			auto& request = g_LagRequests[i];
-			if (request.environment != pEnv || !request.remaining)
-				continue;
-
-			for (const auto& entry : window.ObjectCosts())
-			{
-				if (pEnv->HasObject(entry.first))
-					request.costs[entry.first] += entry.second;
-			}
-			if (request.all)
-				request.steps.push_back(step);
-			if (--request.remaining == 0 && request.all)
-			{
-				// Include sleeping and non-colliding bodies at the end of the ranking.
-				for (auto* object : pEnv->pObjects)
-					request.costs.try_emplace(object);
-			}
+			if (pEnv->HasObject(entry.first))
+				request.costs[entry.first] += entry.second;
 		}
+		if (request.all)
+			request.steps.push_back(step);
+		if (--request.remaining == 0 && request.all)
+		{
+			// Include sleeping and non-colliding bodies at the end of the ranking.
+			for (auto* object : pEnv->pObjects)
+				request.costs.try_emplace(object);
+		}
+	};
+
+	for (size_t i = 0; i < requestCount; ++i)
+	{
+		auto& request = g_LagRequests[i];
+		if (request.environment == pEnv && request.remaining)
+			captureStep(request);
 	}
 
 	if (!reportAverage)
@@ -887,20 +886,34 @@ static void FinishPhysicsProfile(ILuaPhysicsEnvironment* pEnv, bool reportAverag
 	const auto ranked = window.Rank(window.ObjectCosts(), false, [pEnv](IPhysicsObject* object) {
 		return pEnv->HasObject(object);
 	});
-	window.FinishProfile();
+	const size_t beforeHook = g_LagRequests.size();
 	const auto spikeSkip = pCurrentSkipType;
 	pCurrentSkipType = IVP_SkipType::IVP_None;
 	CallPhysicsLag(window.AverageMs(), ranked.empty() ? nullptr : ranked[0].first,
 		ranked.size() < 2 ? nullptr : ranked[1].first, true);
 
 	// Lua can destroy the environment or reset the window in the hook.
-	if (g_pLagWindow && g_pIVPHolyLib.ShouldSkip())
-		pEnv->pendingSkip = pCurrentSkipType;
+	if (g_pLagWindow)
+	{
+		// Only single-step requests made by this AVG hook can reuse its completed
+		// profile. LuaThink still delivers callbacks outside the physics simulation.
+		for (size_t i = beforeHook; i < g_LagRequests.size(); ++i)
+		{
+			auto& request = g_LagRequests[i];
+			if (request.environment == pEnv && request.remaining == 1)
+				captureStep(request);
+		}
+		window.FinishProfile();
+		if (g_pIVPHolyLib.ShouldSkip())
+			pEnv->pendingSkip = pCurrentSkipType;
+	}
 	if (pCurrentSkipType == IVP_SkipType::IVP_None)
 		pCurrentSkipType = spikeSkip;
 }
 
 // GetLagObjects(steps, all, callback) -> true or false, reason
+// One step inside OnPhysicsLag(..., true) uses the AVG profile; all other
+// queries start with the next full simulation step.
 // callback(PhysObj[], milliseconds[], steps[]). Each object receives the full
 // cost of its collisions; steps[i].pairs counts each pair once (top 32, all only).
 LUA_FUNCTION_STATIC(physenv_GetLagObjects)
@@ -1054,7 +1067,7 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 			pEnv->pendingSkip = IVP_SkipType::IVP_None;
 			BeginLagFrame(pEnv);
 			reportAverage = g_pLagWindow->IsProfiling();
-			// Requests made inside this simulation begin with the next complete step.
+			// Snapshot requests before simulation so a spike hook cannot capture a partial step.
 			bool collectPairs = false;
 			for (const auto& request : g_LagRequests)
 			{
@@ -1065,7 +1078,7 @@ static void hook_IVP_Event_Manager_Standard_simulate_time_events(void* eventmana
 			}
 			if (pCurrentSkipType == IVP_SkipType::IVP_SkipSimulation)
 				requestCount = 0;
-			if (requestCount)
+			if (requestCount && !reportAverage)
 				g_pLagWindow->StartProfile(collectPairs);
 			break;
 		}
